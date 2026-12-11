@@ -1,17 +1,35 @@
 use crate::models::{ActiveSession, SteamGame};
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub fn normalize_relative_path(path_str: &str) -> String {
+    path_str
+        .trim()
+        .trim_start_matches('>')
+        .replace('/', "\\")
+        .trim_start_matches('\\')
+        .to_string()
+}
+
 pub fn validate_relative_path(path_str: &str, param_name: &str) -> Result<(), String> {
-    if path_str.trim().is_empty() {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
         return Ok(());
     }
 
-    let path = Path::new(path_str);
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(format!(
+            "Parameter '{}' must be a relative path, but a rooted path was provided: '{}'",
+            param_name, path_str
+        ));
+    }
+
+    let normalized = trimmed.replace('/', "\\");
+    let path = Path::new(&normalized);
     if path.is_absolute() {
         return Err(format!(
             "Parameter '{}' must be a relative path, but a rooted path was provided: '{}'",
@@ -19,14 +37,98 @@ pub fn validate_relative_path(path_str: &str, param_name: &str) -> Result<(), St
         ));
     }
 
-    if path_str.contains("..") {
-        return Err(format!(
-            "Parameter '{}' cannot contain parent directory traversal ('..'): '{}'",
-            param_name, path_str
-        ));
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "Parameter '{}' must be a relative path, but a rooted path was provided: '{}'",
+                    param_name, path_str
+                ));
+            }
+            Component::ParentDir => {
+                return Err(format!(
+                    "Parameter '{}' cannot contain parent directory traversal ('..'): '{}'",
+                    param_name, path_str
+                ));
+            }
+            Component::Normal(seg) => {
+                let seg_str = seg.to_string_lossy();
+                if seg_str.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control()) {
+                    return Err(format!(
+                        "Parameter '{}' contains invalid Windows path characters: '{}'",
+                        param_name, path_str
+                    ));
+                }
+            }
+            Component::CurDir => {}
+        }
     }
 
     Ok(())
+}
+
+pub fn resolve_session_paths(
+    sessions_root: &Path,
+    app_id: u32,
+    install_dir: &str,
+    executable_relative_path: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf, String), String> {
+    let normalized_install = normalize_relative_path(install_dir);
+    let normalized_exe = normalize_relative_path(executable_relative_path);
+
+    validate_relative_path(&normalized_install, "InstallDir")?;
+    validate_relative_path(&normalized_exe, "ExecutableRelativePath")?;
+
+    let session_dir = sessions_root.join(app_id.to_string());
+
+    let exe_path = Path::new(&normalized_exe);
+    let exe_sub_dir = exe_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    validate_relative_path(&exe_sub_dir, "ExecutableSubDir")?;
+
+    let first_sub_segment = Path::new(&exe_sub_dir)
+        .components()
+        .find_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        });
+
+    let skip_duplicate_install_dir = !normalized_install.is_empty()
+        && first_sub_segment
+            .as_deref()
+            .map(|seg| seg.eq_ignore_ascii_case(&normalized_install))
+            .unwrap_or(false);
+
+    let target_dir = if !normalized_install.is_empty() && !skip_duplicate_install_dir {
+        if exe_sub_dir.is_empty() {
+            session_dir.join(&normalized_install)
+        } else {
+            session_dir.join(&normalized_install).join(&exe_sub_dir)
+        }
+    } else if !exe_sub_dir.is_empty() {
+        session_dir.join(&exe_sub_dir)
+    } else {
+        session_dir.clone()
+    };
+
+    let mut exe_file_name = exe_path
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| "game.exe".to_string());
+
+    if exe_file_name.trim().is_empty() {
+        exe_file_name = "game.exe".to_string();
+    }
+
+    if !exe_file_name.to_lowercase().ends_with(".exe") {
+        exe_file_name.push_str(".exe");
+    }
+
+    let target_exe_path = target_dir.join(&exe_file_name);
+
+    Ok((session_dir, target_dir, target_exe_path, exe_file_name))
 }
 
 pub fn get_sessions_root_dir() -> PathBuf {
@@ -109,38 +211,28 @@ fn find_file_in_dir(dir: &Path, target_filename: &str, max_depth: usize) -> Opti
 }
 
 pub fn start_game_session(game: &SteamGame, steam_path: Option<&str>) -> Result<ActiveSession, String> {
-    validate_relative_path(&game.install_dir, "InstallDir")?;
-    validate_relative_path(&game.executable_relative_path, "ExecutableRelativePath")?;
-
     let sessions_root = get_sessions_root_dir();
-    let session_dir = sessions_root.join(game.app_id.to_string());
-    let _ = fs::create_dir_all(&session_dir);
+    let (session_dir, target_dir, target_exe_path, exe_file_name) = resolve_session_paths(
+        &sessions_root,
+        game.app_id,
+        &game.install_dir,
+        &game.executable_relative_path,
+    )?;
 
-    let exe_sub_dir = Path::new(&game.executable_relative_path)
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    validate_relative_path(&exe_sub_dir, "ExecutableSubDir")?;
+    fs::create_dir_all(&session_dir)
+        .map_err(|e| format!("Failed to create session root dir: {}", e))?;
+    fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Failed to create session target dir: {}", e))?;
 
-    let target_dir = if !game.install_dir.is_empty() {
-        session_dir.join(&game.install_dir).join(&exe_sub_dir)
-    } else {
-        session_dir.join(&exe_sub_dir)
-    };
-
-    fs::create_dir_all(&target_dir).map_err(|e| format!("Failed to create session target dir: {}", e))?;
-
-    let host_exe = std::env::current_exe().map_err(|e| format!("Cannot locate host executable: {}", e))?;
-    let mut exe_file_name = Path::new(&game.executable_relative_path)
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_else(|| "game.exe".to_string());
-
-    if !exe_file_name.to_lowercase().ends_with(".exe") {
-        exe_file_name.push_str(".exe");
+    let canonical_session = fs::canonicalize(&session_dir)
+        .map_err(|e| format!("Failed to canonicalize session dir: {}", e))?;
+    let canonical_target = fs::canonicalize(&target_dir)
+        .map_err(|e| format!("Failed to canonicalize session target dir: {}", e))?;
+    if !canonical_target.starts_with(&canonical_session) {
+        return Err("Session target directory escaped sandbox boundary".to_string());
     }
 
-    let target_exe_path = target_dir.join(&exe_file_name);
+    let host_exe = std::env::current_exe().map_err(|e| format!("Cannot locate host executable: {}", e))?;
     fs::copy(&host_exe, &target_exe_path).map_err(|e| format!("Failed to copy host executable: {}", e))?;
 
     if let Some(source_dll) = ensure_steam_api_dll(steam_path) {

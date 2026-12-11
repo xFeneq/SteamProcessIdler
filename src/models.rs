@@ -17,6 +17,8 @@ pub struct SteamGame {
     pub client_icon_hash: Option<String>,
     pub is_running: bool,
     pub is_custom: bool,
+    #[serde(default)]
+    pub has_custom_override: bool,
     pub is_discord_detectable: bool,
     pub is_never_played: bool,
     pub is_vac_protected: bool,
@@ -40,6 +42,7 @@ impl SteamGame {
             client_icon_hash: None,
             is_running: false,
             is_custom: false,
+            has_custom_override: false,
             is_discord_detectable: false,
             is_never_played: false,
             is_vac_protected: false,

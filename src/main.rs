@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Arc;
+use SteamProcessIdler::process_manager;
 use SteamProcessIdler::stub_runner;
 use SteamProcessIdler::ui::SteamProcessIdlerApp;
 
@@ -21,6 +22,10 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+
+    std::thread::spawn(|| {
+        process_manager::cleanup_orphaned_sessions();
+    });
 
     let icon_bytes = include_bytes!("../assets/icon_256.png");
     let icon_data = if let Ok(img) = image::load_from_memory(icon_bytes) {

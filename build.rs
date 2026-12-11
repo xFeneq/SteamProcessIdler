@@ -4,8 +4,8 @@ fn main() {
         res.set_icon("assets/app.ico");
         res.set("ProductName", "SteamProcessIdler");
         res.set("FileDescription", "Steam Process Idler");
-        res.set("ProductVersion", "1.3.0.0");
-        res.set("FileVersion", "1.3.0.0");
+        res.set("ProductVersion", "1.3.1.0");
+        res.set("FileVersion", "1.3.1.0");
         res.set("LegalCopyright", "Copyright (c) 2026");
         let _ = res.compile();
     }

@@ -68,6 +68,7 @@ pub fn apply_overrides(games: &mut Vec<SteamGame>, custom_games: &mut Vec<SteamG
                 existing.name = entry.name;
                 existing.install_dir = entry.install_dir;
                 existing.executable_relative_path = entry.executable_relative_path.clone();
+                existing.has_custom_override = true;
                 if !existing.available_executables.iter().any(|e| e.eq_ignore_ascii_case(&entry.executable_relative_path)) {
                     existing.available_executables.insert(0, entry.executable_relative_path);
                 }
@@ -77,6 +78,7 @@ pub fn apply_overrides(games: &mut Vec<SteamGame>, custom_games: &mut Vec<SteamG
                 new_game.executable_relative_path = entry.executable_relative_path.clone();
                 new_game.available_executables = vec![entry.executable_relative_path];
                 new_game.is_custom = true;
+                new_game.has_custom_override = true;
                 custom_games.push(new_game);
             }
         } else if let Some(existing) = games.iter_mut().find(|g| g.app_id == entry.app_id) {
@@ -85,6 +87,7 @@ pub fn apply_overrides(games: &mut Vec<SteamGame>, custom_games: &mut Vec<SteamG
             }
             if !entry.executable_relative_path.is_empty() {
                 existing.executable_relative_path = entry.executable_relative_path.clone();
+                existing.has_custom_override = true;
                 if !existing.available_executables.iter().any(|e| e.eq_ignore_ascii_case(&entry.executable_relative_path)) {
                     existing.available_executables.insert(0, entry.executable_relative_path);
                 }

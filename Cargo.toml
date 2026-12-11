@@ -1,7 +1,7 @@
 # SteamProcessIdler configuration manifest
 [package]
 name = "SteamProcessIdler"
-version = "1.3.0"
+version = "1.3.1"
 edition = "2024"
 license = "GPL-3.0-only"
 

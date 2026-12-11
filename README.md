@@ -8,7 +8,7 @@ A lightweight, native Windows desktop application to simulate running Steam game
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6?style=flat)](#requirements)
 [![Language](https://img.shields.io/badge/Language-Rust%202024-DEA584?style=flat)](https://www.rust-lang.org)
-[![Version](https://img.shields.io/badge/Version-1.3.0-66C0F4?style=flat)](https://github.com/xFeneq/SteamProcessIdler/releases)
+[![Version](https://img.shields.io/badge/Version-1.3.1-66C0F4?style=flat)](https://github.com/xFeneq/SteamProcessIdler/releases)
 [![License](https://img.shields.io/badge/License-GPL--3.0-0284C7?style=flat)](LICENSE)
 
 </div>
@@ -47,8 +47,9 @@ SteamProcessIdler operates entirely on your local machine using authentic Steamw
 
 #### 1. Smart Library & Discord Detection
 - **Fast binary library scanning:** Parses `appinfo.vdf`, `libraryfolders.vdf`, and `localconfig.vdf` directly from your local Steam directory with multi-account support.
-- **Discord Quests & Activity compatibility:** Automatically tags games matching Discord's detectable application list (`DC` badge) for guaranteed quest completion.
-- **Executable path overrides:** Customize relative executable paths per title for games that use custom launchers, with one-click **Reset to Default**.
+- **Discord Quests & Activity compatibility:** Automatically tags games matching Discord's detectable application list (`DC` badge), skips external launchers/installers (such as `HYP.exe`), and resolves the required relative subdirectory path (e.g. `ZenlessZoneZero Game\ZenlessZoneZero.exe`) for reliable quest tracking.
+- **Executable path overrides:** Customize relative executable paths per title for games that use custom launchers, with one-click **Reset to Default** — user overrides are always preserved across refreshes.
+- **Fast library toolbar:** Search by name, AppID, or `.exe` with a quick clear (`×`) button, switch between List and Grid views, and refresh your library directly from the toolbar.
 - **Custom game registration:** Easily register and idle non-library games or custom AppIDs using `+ Add Custom`.
 
 #### 2. VAC & Anti-Cheat Safety Shield
@@ -92,6 +93,18 @@ SteamProcessIdler operates entirely on your local machine using authentic Steamw
 
 #### Is it safe to use with VAC / Anti-Cheat games?
 SteamProcessIdler never modifies, patches, or injects into game memory or system files. It runs a standalone stub that calls standard Steamworks API functions (`SteamAPI_Init` / `SteamAPI_Shutdown`). Furthermore, the built-in **VAC & Anti-Cheat Safety Shield** proactively locks protected titles if active anti-cheat processes (such as EAC, BattlEye, or Vanguard) are detected in the system. As a general rule, you should avoid running simulated sessions alongside active competitive multiplayer games.
+
+---
+
+### Troubleshooting & Diagnostics
+
+Having trouble with **Discord Quests** (e.g., launcher-based games or missing executable subdirectories), **Steam "In-Game" status**, or the **VAC & Anti-Cheat Safety Shield**?
+
+See the dedicated **[Technical Troubleshooting & Diagnostics Guide](TROUBLESHOOTING.md)** for:
+- How Steam (`appinfo.vdf`, `steam_api64.dll`) and Discord (`HWND` + detectable path suffix) detection works.
+- Why launchers (such as `HYP.exe`) or missing subdirectories block Discord Quests and how automatic resolution & manual overrides fix it.
+- How the 3-layer VAC/Anti-Cheat shield works (including resident services like Riot Vanguard).
+- Exact local paths for configuration, caches, session sandboxes, and diagnostics.
 
 ---
 

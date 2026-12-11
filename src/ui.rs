@@ -219,10 +219,13 @@ impl SteamProcessIdlerApp {
     fn refresh_library(&mut self) {
         self.games = scan_games(self.steam_path.as_deref());
 
+        if !self.discord_detectable_cache.is_empty() {
+            enrich_games_with_discord_data(&mut self.games, &self.discord_detectable_cache);
+        }
+
         self.apply_overrides_to_all_games();
 
         if !self.discord_detectable_cache.is_empty() {
-            enrich_games_with_discord_data(&mut self.games, &self.discord_detectable_cache);
             enrich_games_with_discord_data(&mut self.custom_games, &self.discord_detectable_cache);
         }
 
@@ -590,6 +593,7 @@ impl eframe::App for SteamProcessIdlerApp {
         if let Ok(list) = self.discord_rx.try_recv() {
             self.discord_detectable_cache = list;
             enrich_games_with_discord_data(&mut self.games, &self.discord_detectable_cache);
+            self.apply_overrides_to_all_games();
             enrich_games_with_discord_data(&mut self.custom_games, &self.discord_detectable_cache);
         }
 
@@ -836,17 +840,11 @@ impl SteamProcessIdlerApp {
                                 new_game.default_executable = "game.exe".to_string();
                                 new_game.available_executables = vec!["game.exe".to_string()];
                                 new_game.is_custom = true;
+                                new_game.has_custom_override = true;
                                 self.editing_game = Some(new_game);
                                 self.is_editing_custom = true;
                                 self.show_edit_game_modal = true;
                             }
-                        }
-
-                        ui.add_space(8.0);
-
-                        let refresh_enabled = !is_any_modal_open;
-                        if render_top_bar_button(ui, "Refresh Library", [115.0, 32.0], refresh_enabled).clicked() {
-                            self.refresh_library();
                         }
 
                         if let Some(ref update) = self.update_info {
@@ -1363,12 +1361,22 @@ impl SteamProcessIdlerApp {
         let total_count = self.games.len() + self.custom_games.len();
 
         ui.horizontal(|ui| {
+            let has_search_text = !self.search_query.is_empty();
+            let search_width = if has_search_text { 304.0 } else { 340.0 };
             let search_edit = egui::TextEdit::singleline(&mut self.search_query)
                 .hint_text("Search by name, AppID, or .exe...")
                 .font(FontId::proportional(14.0))
                 .margin(Margin::symmetric(12, 8))
                 .vertical_align(Align::Center);
-            ui.add_sized([340.0, 34.0], search_edit);
+            let search_response = ui.add_sized([search_width, 34.0], search_edit);
+
+            if has_search_text {
+                ui.add_space(4.0);
+                if render_search_clear_button(ui, vec2(32.0, 34.0), !is_any_modal_open).clicked() {
+                    self.search_query.clear();
+                    search_response.request_focus();
+                }
+            }
 
             ui.add_space(8.0);
             render_counter_pill(ui, filtered_indices.len(), total_count);
@@ -1376,6 +1384,13 @@ impl SteamProcessIdlerApp {
             ui.add_space(8.0);
             if render_view_mode_buttons(ui, &mut self.settings.view_mode).changed() {
                 save_settings(&self.settings);
+            }
+
+            ui.add_space(8.0);
+            let refresh_enabled = !is_any_modal_open;
+            if render_refresh_icon_button(ui, vec2(34.0, 34.0), refresh_enabled).clicked() {
+                self.refresh_library();
+                self.set_status("Library refreshed.");
             }
 
             if let Some((ref msg, time)) = self.status_message {
@@ -2970,11 +2985,14 @@ impl SteamProcessIdlerApp {
         if reset_game {
             if let Some(mut g) = self.editing_game.take() {
                 remove_override(g.app_id);
-                if !g.default_executable.is_empty() {
-                    g.executable_relative_path = g.default_executable.clone();
-                }
                 if let Some(existing) = self.games.iter_mut().find(|x| x.app_id == g.app_id) {
-                    existing.executable_relative_path = g.executable_relative_path.clone();
+                    existing.has_custom_override = false;
+                    if !existing.default_executable.is_empty() {
+                        existing.executable_relative_path = existing.default_executable.clone();
+                    } else if !g.default_executable.is_empty() {
+                        existing.executable_relative_path = g.default_executable.clone();
+                    }
+                    g.executable_relative_path = existing.executable_relative_path.clone();
                 }
                 self.set_status(&format!("Reset {} to default executable.", g.name));
             }
@@ -2993,16 +3011,29 @@ impl SteamProcessIdlerApp {
                     game.default_executable = self.edit_exe_path.trim().to_string();
                     game.available_executables = vec![game.executable_relative_path.clone()];
                     game.is_custom = true;
+                    game.has_custom_override = true;
                     save_or_update_override(&game);
                     self.custom_games.retain(|g| g.app_id != app_id);
                     self.custom_games.push(game);
+                    if !self.discord_detectable_cache.is_empty() {
+                        enrich_games_with_discord_data(&mut self.custom_games, &self.discord_detectable_cache);
+                    }
                     self.set_status("Custom game added.");
                 }
             } else if let Some(mut g) = self.editing_game.take() {
                 g.executable_relative_path = self.edit_exe_path.trim().to_string();
+                g.has_custom_override = true;
                 save_or_update_override(&g);
                 if let Some(existing) = self.games.iter_mut().find(|x| x.app_id == g.app_id) {
                     existing.executable_relative_path = g.executable_relative_path.clone();
+                    existing.has_custom_override = true;
+                    if !existing
+                        .available_executables
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&g.executable_relative_path))
+                    {
+                        existing.available_executables.insert(0, g.executable_relative_path.clone());
+                    }
                 }
                 self.set_status(&format!("Updated executable for {}.", g.name));
             }
@@ -4614,4 +4645,132 @@ fn render_favorite_star_button(ui: &mut Ui, is_favorite: bool, size: f32) -> egu
     } else {
         "Add to Favorites"
     })
+}
+
+fn render_search_clear_button(ui: &mut Ui, size: egui::Vec2, is_enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        size,
+        if is_enabled { egui::Sense::click() } else { egui::Sense::hover() },
+    );
+    let is_hovered = is_enabled && response.hovered();
+
+    let bg_color = if is_hovered {
+        Color32::from_rgb(0x2A, 0x38, 0x4D)
+    } else {
+        Color32::from_rgb(0x1E, 0x2D, 0x3D)
+    };
+    let stroke_color = if is_hovered {
+        Color32::from_rgb(0x66, 0xC0, 0xF4)
+    } else if is_enabled {
+        Color32::from_rgb(0x32, 0x52, 0x70)
+    } else {
+        Color32::from_rgb(0x22, 0x30, 0x40)
+    };
+
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg_color);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, stroke_color),
+        StrokeKind::Inside,
+    );
+
+    let icon_color = if is_enabled {
+        if is_hovered {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0xC7, 0xD5, 0xE0)
+        }
+    } else {
+        Color32::from_rgb(0x6B, 0x72, 0x80)
+    };
+
+    let c = rect.center();
+    let d = 4.5_f32;
+    ui.painter().line_segment(
+        [pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)],
+        Stroke::new(1.8_f32, icon_color),
+    );
+    ui.painter().line_segment(
+        [pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)],
+        Stroke::new(1.8_f32, icon_color),
+    );
+
+    response.on_hover_text("Clear search")
+}
+
+fn render_refresh_icon_button(ui: &mut Ui, size: egui::Vec2, is_enabled: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        size,
+        if is_enabled { egui::Sense::click() } else { egui::Sense::hover() },
+    );
+    let is_hovered = is_enabled && response.hovered();
+
+    let bg_color = if is_hovered {
+        Color32::from_rgb(0x2A, 0x38, 0x4D)
+    } else {
+        Color32::from_rgb(0x1E, 0x2D, 0x3D)
+    };
+    let stroke_color = if is_hovered {
+        Color32::from_rgb(0x66, 0xC0, 0xF4)
+    } else if is_enabled {
+        Color32::from_rgb(0x32, 0x52, 0x70)
+    } else {
+        Color32::from_rgb(0x22, 0x30, 0x40)
+    };
+
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg_color);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0_f32, stroke_color),
+        StrokeKind::Inside,
+    );
+
+    let icon_color = if is_enabled {
+        if is_hovered {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0xE5, 0xEC, 0xEE)
+        }
+    } else {
+        Color32::from_rgb(0x6B, 0x72, 0x80)
+    };
+
+    let c = rect.center();
+    let radius = 7.2_f32;
+    let start_angle = 0.45_f32;
+    let sweep = 4.85_f32;
+    let end_angle = start_angle + sweep;
+    let segments = 20_usize;
+
+    let mut arc_points = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let t = (i as f32) / (segments as f32);
+        let a = start_angle + sweep * t;
+        arc_points.push(pos2(c.x + a.cos() * radius, c.y + a.sin() * radius));
+    }
+
+    ui.painter().add(egui::Shape::line(
+        arc_points,
+        Stroke::new(1.8_f32, icon_color),
+    ));
+
+    let tip_base = pos2(c.x + end_angle.cos() * radius, c.y + end_angle.sin() * radius);
+    let tx = -end_angle.sin();
+    let ty = end_angle.cos();
+    let rx = end_angle.cos();
+    let ry = end_angle.sin();
+
+    let p_tip = pos2(tip_base.x + tx * 3.8, tip_base.y + ty * 3.8);
+    let p_outer = pos2(tip_base.x - tx * 2.0 + rx * 3.2, tip_base.y - ty * 2.0 + ry * 3.2);
+    let p_inner = pos2(tip_base.x - tx * 2.0 - rx * 3.2, tip_base.y - ty * 2.0 - ry * 3.2);
+
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![p_tip, p_outer, p_inner],
+        icon_color,
+        Stroke::NONE,
+    ));
+
+    response.on_hover_text("Refresh Library")
 }

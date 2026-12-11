@@ -810,6 +810,7 @@ fn parse_kv_data(
         client_icon_hash: clienticon,
         is_running: false,
         is_custom: false,
+        has_custom_override: false,
         is_discord_detectable: false,
         is_never_played,
         is_vac_protected,
@@ -1050,6 +1051,70 @@ fn parse_launch_config_os(reader: &mut KvReader<'_>, is_windows: &mut bool) {
     }
 }
 
+pub fn is_launcher_or_utility_exe(exe: &str) -> bool {
+    let normalized = exe.trim().trim_start_matches('>').replace('/', "\\").to_lowercase();
+    let file_name = Path::new(&normalized)
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or(&normalized);
+
+    const KNOWN_LAUNCHERS: &[&str] = &[
+        "hyp.exe",
+        "launcher.exe",
+        "gamelauncher.exe",
+        "pclauncher.exe",
+        "clientlauncher.exe",
+        "kr_launcher.exe",
+        "kuro_launcher.exe",
+        "steamlauncher.exe",
+        "eac_launcher.exe",
+        "start_protected_game.exe",
+        "redprelauncher.exe",
+        "larianlauncher.exe",
+        "2klauncher.exe",
+        "bethesdanetlauncher.exe",
+        "glyphclientapp.exe",
+        "playgtav.exe",
+        "rgl_launcher.exe",
+        "jagexlauncher.exe",
+        "ffxivboot.exe",
+        "ffxivboot64.exe",
+        "wgc.exe",
+        "gamecenter.exe",
+        "pbsvc.exe",
+        "binkplay.exe",
+        "battlesizer.exe",
+    ];
+
+    if KNOWN_LAUNCHERS.iter().any(|&known| file_name == known) {
+        return true;
+    }
+
+    const UTILITY_SUBSTRINGS: &[&str] = &[
+        "launcher",
+        "unins",
+        "crash",
+        "report",
+        "bugsplat",
+        "setup",
+        "install",
+        "config",
+        "dxsetup",
+        "vcredist",
+        "redist",
+        "prereq",
+        "updater",
+        "patcher",
+        "bootstrap",
+        "workshop_manager",
+        "itempooleditor",
+        "animationeditor",
+        "roomeditor",
+    ];
+
+    UTILITY_SUBSTRINGS.iter().any(|&sub| file_name.contains(sub))
+}
+
 fn score_executable(exe: &str, game_name: &str, install_dir: &str) -> i32 {
     let lower_exe = exe.to_lowercase();
     let lower_game = game_name.to_lowercase().replace(' ', "");
@@ -1065,17 +1130,27 @@ fn score_executable(exe: &str, game_name: &str, install_dir: &str) -> i32 {
         || file_name.contains("crash")
         || file_name.contains("report")
         || file_name.contains("setup")
+        || file_name.contains("install")
         || file_name.contains("config")
         || file_name.contains("dxsetup")
         || file_name.contains("vcredist")
+        || file_name.contains("redist")
+        || file_name.contains("prereq")
+        || file_name.contains("updater")
+        || file_name.contains("patcher")
+        || file_name.contains("bootstrap")
     {
-        return -100;
+        return -120;
     }
 
     let mut score = 0;
 
+    if is_launcher_or_utility_exe(exe) {
+        score -= 80;
+    }
+
     if !exe.contains('\\') && !exe.contains('/') {
-        score += 30;
+        score += 20;
     }
 
     if !lower_dir.is_empty() && file_name.contains(&lower_dir) {
@@ -1093,10 +1168,6 @@ fn score_executable(exe: &str, game_name: &str, install_dir: &str) -> i32 {
 
     if !clean_game_name.is_empty() && clean_file_name.contains(&clean_game_name) {
         score += 50;
-    }
-
-    if file_name.contains("launcher") {
-        score -= 10;
     }
 
     if lower_exe.contains("bin64") || lower_exe.contains("x64") || lower_exe.contains("win64") {
