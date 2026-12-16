@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 
 pub mod discord_detectable;
+pub mod error_manager;
 pub mod history;
 pub mod models;
 pub mod overrides;

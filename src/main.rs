@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Arc;
+use SteamProcessIdler::error_manager;
 use SteamProcessIdler::process_manager;
 use SteamProcessIdler::stub_runner;
 use SteamProcessIdler::ui::SteamProcessIdlerApp;
 
 fn main() -> eframe::Result<()> {
+    error_manager::install_panic_hook();
     let args: Vec<String> = std::env::args().collect();
 
     if let Some(pos) = args.iter().position(|a| a == "--stub") {

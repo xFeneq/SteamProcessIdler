@@ -1,6 +1,10 @@
 use crate::discord_detectable::{
     enrich_games_with_discord_data, fetch_or_load_detectable, DiscordDetectableApplication,
 };
+use crate::error_manager::{
+    build_github_issue_url, format_full_report, get_windows_version_string,
+    load_pending_crash_reports, open_url_in_browser, AppError, MAX_ISSUE_URL_LEN,
+};
 use crate::history::{
     clear_history_file, format_duration_human, format_timestamp_human, load_history,
     record_session_finish, HistoryStore,
@@ -17,14 +21,19 @@ use crate::settings::{load_settings, save_settings, AppSettings, SortOrder, Time
 use crate::steam_scanner::{
     download_missing_banner, download_missing_icon, get_steam_installation_path, scan_games,
 };
-use crate::updater::{check_for_updates, install_update, UpdateInfo};
+use crate::updater::{
+    check_for_updates, download_and_install_update, parse_markdown, MarkdownBlock, MarkdownSpan,
+    UpdateInfo, UpdateProgress, UpdateStage, GITHUB_RELEASES_PAGE_URL,
+};
 use egui::{
     pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin,
-    Order, RichText, ScrollArea, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui,
+    Order, RichText, ScrollArea, Stroke, StrokeKind, TextFormat, TextureHandle, TextureOptions, Ui,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -59,8 +68,18 @@ pub struct SteamProcessIdlerApp {
 
     update_info: Option<UpdateInfo>,
     is_checking_updates: bool,
-    update_rx: Receiver<Option<UpdateInfo>>,
-    update_tx: Sender<Option<UpdateInfo>>,
+    update_rx: Receiver<(Result<Option<UpdateInfo>, String>, bool)>,
+    update_tx: Sender<(Result<Option<UpdateInfo>, String>, bool)>,
+    update_check_error: Option<String>,
+    show_update_modal: bool,
+    update_progress: Option<UpdateProgress>,
+    update_progress_rx: Option<Receiver<UpdateProgress>>,
+    update_cancel_flag: Option<Arc<AtomicBool>>,
+    update_install_error: Option<String>,
+
+    error_queue: VecDeque<AppError>,
+    error_copied_at: Option<std::time::Instant>,
+    windows_version: String,
 
     show_settings_modal: bool,
     show_edit_game_modal: bool,
@@ -100,6 +119,11 @@ impl SteamProcessIdlerApp {
         let settings = load_settings();
         let steam_path = get_steam_installation_path();
         let history_store = load_history();
+        let windows_version = get_windows_version_string();
+        let mut error_queue = VecDeque::new();
+        for crash in load_pending_crash_reports() {
+            error_queue.push_back(crash);
+        }
 
         let mut app = Self {
             games: Vec::new(),
@@ -124,6 +148,15 @@ impl SteamProcessIdlerApp {
             is_checking_updates: false,
             update_rx,
             update_tx,
+            update_check_error: None,
+            show_update_modal: false,
+            update_progress: None,
+            update_progress_rx: None,
+            update_cancel_flag: None,
+            update_install_error: None,
+            error_queue,
+            error_copied_at: None,
+            windows_version,
             show_settings_modal: false,
             show_edit_game_modal: false,
             show_details_modal: false,
@@ -162,14 +195,27 @@ impl SteamProcessIdlerApp {
         });
 
         if app.settings.check_updates_on_startup {
-            app.check_updates_async();
+            app.check_updates_async(false);
         }
 
         app
     }
 
+    fn is_update_in_progress(&self) -> bool {
+        matches!(
+            self.update_progress.as_ref().map(|p| p.stage),
+            Some(UpdateStage::Downloading | UpdateStage::Verifying | UpdateStage::Restarting)
+        )
+    }
+
+    fn push_error(&mut self, err: AppError) {
+        self.error_queue.push_back(err);
+    }
+
     fn has_active_modal(&self) -> bool {
         self.show_settings_modal
+            || self.show_update_modal
+            || !self.error_queue.is_empty()
             || self.show_edit_game_modal
             || self.show_details_modal
             || self.show_dc_info_modal
@@ -239,12 +285,54 @@ impl SteamProcessIdlerApp {
         }
     }
 
-    fn check_updates_async(&mut self) {
+    fn check_updates_async(&mut self, is_manual: bool) {
         self.is_checking_updates = true;
+        self.update_check_error = None;
         let tx = self.update_tx.clone();
         thread::spawn(move || {
-            let info = check_for_updates();
-            let _ = tx.send(info);
+            let result = check_for_updates();
+            let _ = tx.send((result, is_manual));
+        });
+    }
+
+    fn start_update_download(&mut self, url: String, ctx: egui::Context) {
+        if self.is_update_in_progress() {
+            return;
+        }
+        stop_all_sessions(&mut self.active_sessions);
+        for g in &mut self.games {
+            g.is_running = false;
+        }
+        for g in &mut self.custom_games {
+            g.is_running = false;
+        }
+
+        let (tx, rx) = channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_clone = cancel_flag.clone();
+
+        self.update_install_error = None;
+        self.update_progress = Some(UpdateProgress {
+            stage: UpdateStage::Downloading,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: Some("Starting update download...".to_string()),
+        });
+        self.update_progress_rx = Some(rx);
+        self.update_cancel_flag = Some(cancel_flag);
+
+        thread::spawn(move || {
+            let err_tx = tx.clone();
+            let ctx_clone = ctx.clone();
+            if let Err(e) = download_and_install_update(&url, tx, cancel_clone, Some(ctx)) {
+                let _ = err_tx.send(UpdateProgress {
+                    stage: UpdateStage::Failed,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    message: Some(e),
+                });
+                ctx_clone.request_repaint();
+            }
         });
     }
 
@@ -388,6 +476,16 @@ impl SteamProcessIdlerApp {
             }
             Err(e) => {
                 self.set_status(&format!("Failed to launch {}: {}", game.name, e));
+                self.push_error(AppError::new(
+                    "LAUNCH-001",
+                    "process_manager",
+                    format!("Failed to launch {}", game.name),
+                    e.clone(),
+                    format!(
+                        "Game: {}\nAppID: {}\nExecutable: {}\nError: {}",
+                        game.name, game.app_id, game.executable_relative_path, e
+                    ),
+                ));
             }
         }
     }
@@ -597,9 +695,58 @@ impl eframe::App for SteamProcessIdlerApp {
             enrich_games_with_discord_data(&mut self.custom_games, &self.discord_detectable_cache);
         }
 
-        if let Ok(info) = self.update_rx.try_recv() {
+        if let Ok((result, is_manual)) = self.update_rx.try_recv() {
             self.is_checking_updates = false;
-            self.update_info = info;
+            match result {
+                Ok(info) => {
+                    self.update_info = info;
+                    self.update_check_error = None;
+                }
+                Err(e) => {
+                    self.update_check_error = Some(e.clone());
+                    if is_manual {
+                        self.push_error(AppError::new(
+                            "UPD-CHK-001",
+                            "updater",
+                            "Update Check Failed",
+                            "Unable to check GitHub Releases for updates.",
+                            e,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut latest_progress: Option<UpdateProgress> = None;
+        if let Some(ref rx) = self.update_progress_rx {
+            while let Ok(p) = rx.try_recv() {
+                latest_progress = Some(p);
+            }
+        }
+        if let Some(p) = latest_progress {
+            match p.stage {
+                UpdateStage::Failed => {
+                    let reason = p
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| "Unknown update error.".to_string());
+                    self.update_install_error = Some(reason.clone());
+                    self.update_progress = None;
+                    self.update_progress_rx = None;
+                    self.update_cancel_flag = None;
+                    self.set_status(&format!("Update failed: {}", reason));
+                }
+                UpdateStage::Cancelled => {
+                    self.update_progress = None;
+                    self.update_progress_rx = None;
+                    self.update_cancel_flag = None;
+                    self.set_status("Update download cancelled.");
+                }
+                _ => {
+                    self.update_progress = Some(p);
+                    ctx.request_repaint();
+                }
+            }
         }
 
         let planner_action = self.planner.tick(&self.settings);
@@ -701,23 +848,32 @@ impl eframe::App for SteamProcessIdlerApp {
                 });
 
             if backdrop_clicked || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.show_settings_modal = false;
-                self.show_edit_game_modal = false;
-                self.show_details_modal = false;
-                self.show_dc_info_modal = false;
-                self.show_vac_info_modal = false;
-                self.show_ac_info_modal = false;
-                self.show_history_modal = false;
-                self.show_duplicate_process_modal = None;
-                self.show_vac_shield_blocked_modal = None;
-                self.show_vac_shield_disable_warning_modal = false;
-                self.selected_details_game = None;
-                self.pending_vac_notice_game = None;
-                self.pending_ac_notice_game = None;
+                if !self.error_queue.is_empty() {
+                    self.error_queue.pop_front();
+                    self.error_copied_at = None;
+                } else {
+                    if !self.is_update_in_progress() {
+                        self.show_update_modal = false;
+                    }
+                    self.show_settings_modal = false;
+                    self.show_edit_game_modal = false;
+                    self.show_details_modal = false;
+                    self.show_dc_info_modal = false;
+                    self.show_vac_info_modal = false;
+                    self.show_ac_info_modal = false;
+                    self.show_history_modal = false;
+                    self.show_duplicate_process_modal = None;
+                    self.show_vac_shield_blocked_modal = None;
+                    self.show_vac_shield_disable_warning_modal = false;
+                    self.selected_details_game = None;
+                    self.pending_vac_notice_game = None;
+                    self.pending_ac_notice_game = None;
+                }
             }
         }
 
         self.render_settings_modal(ctx);
+        self.render_update_modal(ctx);
         self.render_edit_game_modal(ctx);
         self.render_details_modal(ctx);
         self.render_vac_safety_modal(ctx);
@@ -729,6 +885,7 @@ impl eframe::App for SteamProcessIdlerApp {
         self.render_duplicate_process_modal(ctx);
         self.render_vac_shield_blocked_modal(ctx);
         self.render_vac_shield_disable_warning_modal(ctx);
+        self.render_error_modal(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -849,7 +1006,7 @@ impl SteamProcessIdlerApp {
 
                         if let Some(ref update) = self.update_info {
                             ui.add_space(8.0);
-                            let update_enabled = !is_any_modal_open || self.show_settings_modal;
+                            let update_enabled = !is_any_modal_open || self.show_update_modal;
                             let update_btn = egui::Button::new(
                                 RichText::new(format!("Update Available (v{})", update.latest_version))
                                     .color(Color32::from_rgb(0x17, 0x1A, 0x21))
@@ -864,7 +1021,7 @@ impl SteamProcessIdlerApp {
                             .corner_radius(CornerRadius::same(6));
 
                             if ui.add_enabled(update_enabled, update_btn).clicked() {
-                                self.show_settings_modal = true;
+                                self.show_update_modal = true;
                             }
                         }
                     });
@@ -1361,22 +1518,95 @@ impl SteamProcessIdlerApp {
         let total_count = self.games.len() + self.custom_games.len();
 
         ui.horizontal(|ui| {
-            let has_search_text = !self.search_query.is_empty();
-            let search_width = if has_search_text { 304.0 } else { 340.0 };
+            let search_total_width = 340.0_f32;
+            let search_height = 34.0_f32;
+            let clear_reserve = 28.0_f32;
+            let (search_rect, _) = ui.allocate_exact_size(
+                vec2(search_total_width, search_height),
+                egui::Sense::hover(),
+            );
+
+            ui.painter().rect_filled(
+                search_rect,
+                CornerRadius::same(6),
+                Color32::from_rgb(0x1B, 0x28, 0x38),
+            );
+
+            let input_rect = egui::Rect::from_min_max(
+                pos2(search_rect.min.x + 10.0, search_rect.min.y + 4.0),
+                pos2(search_rect.max.x - clear_reserve, search_rect.max.y - 4.0),
+            );
+
             let search_edit = egui::TextEdit::singleline(&mut self.search_query)
+                .frame(false)
                 .hint_text("Search by name, AppID, or .exe...")
                 .font(FontId::proportional(14.0))
-                .margin(Margin::symmetric(12, 8))
+                .desired_width(input_rect.width())
                 .vertical_align(Align::Center);
-            let search_response = ui.add_sized([search_width, 34.0], search_edit);
 
+            let search_response = ui.put(input_rect, search_edit);
+
+            let has_search_text = !self.search_query.is_empty();
+            let mut clear_hovered = false;
             if has_search_text {
-                ui.add_space(4.0);
-                if render_search_clear_button(ui, vec2(32.0, 34.0), !is_any_modal_open).clicked() {
+                let clear_rect = egui::Rect::from_min_max(
+                    pos2(search_rect.max.x - 26.0, search_rect.min.y + 4.0),
+                    pos2(search_rect.max.x - 4.0, search_rect.max.y - 4.0),
+                );
+                let clear_sense = if !is_any_modal_open {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                let clear_response =
+                    ui.interact(clear_rect, ui.id().with("search_clear_inline"), clear_sense);
+                clear_hovered = !is_any_modal_open && clear_response.hovered();
+                if clear_hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+
+                let icon_color = if !is_any_modal_open {
+                    if clear_hovered {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(0x8F, 0x98, 0xA0)
+                    }
+                } else {
+                    Color32::from_rgb(0x55, 0x60, 0x6E)
+                };
+
+                let c = clear_rect.center();
+                let d = 4.2_f32;
+                ui.painter().line_segment(
+                    [pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)],
+                    Stroke::new(1.6_f32, icon_color),
+                );
+                ui.painter().line_segment(
+                    [pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)],
+                    Stroke::new(1.6_f32, icon_color),
+                );
+
+                if clear_response.on_hover_text("Clear search").clicked() && !is_any_modal_open {
                     self.search_query.clear();
                     search_response.request_focus();
                 }
             }
+
+            let container_hovered =
+                !is_any_modal_open && (search_response.hovered() || clear_hovered);
+            let border_stroke = if search_response.has_focus() {
+                Stroke::new(1.25_f32, Color32::from_rgb(0x66, 0xC0, 0xF4))
+            } else if container_hovered {
+                Stroke::new(1.0_f32, Color32::from_rgb(0x3B, 0x5D, 0x7A))
+            } else {
+                Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x47, 0x5E))
+            };
+            ui.painter().rect_stroke(
+                search_rect,
+                CornerRadius::same(6),
+                border_stroke,
+                StrokeKind::Inside,
+            );
 
             ui.add_space(8.0);
             render_counter_pill(ui, filtered_indices.len(), total_count);
@@ -2408,36 +2638,37 @@ impl SteamProcessIdlerApp {
                                 .strong(),
                         );
 
-                        ui.add_space(4.0);
-                        ui.label("Changelog:");
-                        ScrollArea::vertical().max_height(80.0).show(ui, |ui| {
-                            ui.label(RichText::new(&update.changelog).font(FontId::proportional(11.0)));
-                        });
-
                         ui.add_space(8.0);
-                        let install_btn = egui::Button::new(
-                            RichText::new("Download & Install Update")
-                                .color(Color32::from_rgb(0x17, 0x1A, 0x21))
-                                .font(FontId::proportional(12.5))
-                                .strong(),
-                        )
-                        .fill(Color32::from_rgb(0x66, 0xC0, 0xF4))
-                        .corner_radius(CornerRadius::same(6));
+                        ui.horizontal(|ui| {
+                            let open_update_btn = egui::Button::new(
+                                RichText::new("Open Update & Changelog")
+                                    .color(Color32::from_rgb(0x17, 0x1A, 0x21))
+                                    .font(FontId::proportional(12.5))
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(0x66, 0xC0, 0xF4))
+                            .corner_radius(CornerRadius::same(6));
 
-                        if ui.add_sized([220.0, 32.0], install_btn).clicked() {
-                            let url = update.download_url.clone();
-                            stop_all_sessions(&mut self.active_sessions);
-                            if let Err(e) = install_update(&url) {
-                                self.set_status(&format!("Update error: {}", e));
+                            if ui.add_sized([210.0, 32.0], open_update_btn).clicked() {
+                                close_modal = true;
+                                self.show_update_modal = true;
                             }
-                        }
+                        });
                     } else if self.is_checking_updates {
                         ui.label("Checking for updates...");
                     } else {
-                        ui.label(
-                            RichText::new("You are running the latest version.")
-                                .color(Color32::from_rgb(0x57, 0xCB, 0x58)),
-                        );
+                        if let Some(ref err) = self.update_check_error {
+                            ui.label(
+                                RichText::new(format!("Last check failed: {}", err))
+                                    .color(Color32::from_rgb(0xF8, 0x71, 0x71))
+                                    .font(FontId::proportional(11.5)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("You are running the latest version.")
+                                    .color(Color32::from_rgb(0x57, 0xCB, 0x58)),
+                            );
+                        }
 
                         ui.add_space(6.0);
                         let check_btn = egui::Button::new(
@@ -2450,7 +2681,7 @@ impl SteamProcessIdlerApp {
                         .corner_radius(CornerRadius::same(6));
 
                         if ui.add_sized([150.0, 30.0], check_btn).clicked() {
-                            self.check_updates_async();
+                            self.check_updates_async(true);
                         }
                     }
                 });
@@ -2474,6 +2705,491 @@ impl SteamProcessIdlerApp {
 
         if close_modal {
             self.show_settings_modal = false;
+        }
+    }
+
+    fn render_update_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_update_modal {
+            return;
+        }
+
+        let mut close_modal = false;
+        let mut start_download_url: Option<String> = None;
+        let mut cancel_download = false;
+        let mut open_releases_page = false;
+        let mut report_update_error: Option<String> = None;
+
+        let is_in_progress = self.is_update_in_progress();
+        let update_snapshot = self.update_info.clone();
+        let progress_snapshot = self.update_progress.clone();
+        let install_error_snapshot = self.update_install_error.clone();
+
+        egui::Window::new("Update & Changelog")
+            .order(Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(580.0, 520.0))
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(0x1B, 0x28, 0x38))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x47, 0x5E)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                if let Some(ref update) = update_snapshot {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .font(FontId::proportional(14.0))
+                                .color(Color32::from_rgb(0x8F, 0x98, 0xA0)),
+                        );
+                        ui.label(
+                            RichText::new("->")
+                                .font(FontId::proportional(14.0))
+                                .color(Color32::from_rgb(0x66, 0xC0, 0xF4)),
+                        );
+                        ui.label(
+                            RichText::new(format!("v{}", update.latest_version))
+                                .font(FontId::proportional(15.0))
+                                .color(Color32::from_rgb(0x66, 0xC0, 0xF4))
+                                .strong(),
+                        );
+                        if update.releases.len() > 1 {
+                            ui.add_space(8.0);
+                            render_badge(
+                                ui,
+                                &format!("{} releases", update.releases.len()),
+                                Color32::from_rgb(0x2A, 0x47, 0x5E),
+                            );
+                        }
+                    });
+
+                    ui.add_space(10.0);
+
+                    let scroll_height = if progress_snapshot.is_some() || install_error_snapshot.is_some() {
+                        250.0
+                    } else {
+                        350.0
+                    };
+
+                    Frame::NONE
+                        .fill(Color32::from_rgb(0x11, 0x18, 0x22))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x24, 0x38, 0x4D)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ScrollArea::vertical()
+                                .id_salt("update_changelog_scroll")
+                                .max_height(scroll_height)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for (idx, release) in update.releases.iter().enumerate() {
+                                        if idx > 0 {
+                                            ui.add_space(10.0);
+                                            ui.separator();
+                                            ui.add_space(10.0);
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&release.title)
+                                                    .font(FontId::proportional(14.5))
+                                                    .color(Color32::from_rgb(0x66, 0xC0, 0xF4))
+                                                    .strong(),
+                                            );
+                                            if !release.published_at.is_empty() {
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(&release.published_at)
+                                                                .font(FontId::proportional(11.0))
+                                                                .color(Color32::from_rgb(0x8F, 0x98, 0xA0)),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        render_markdown_blocks(ui, &parse_markdown(&release.body));
+                                    }
+                                });
+                        });
+
+                    if let Some(ref prog) = progress_snapshot {
+                        ui.add_space(12.0);
+                        let stage_label = match prog.stage {
+                            UpdateStage::Downloading => "Downloading",
+                            UpdateStage::Verifying => "Verifying",
+                            UpdateStage::Restarting => "Restarting",
+                            UpdateStage::Failed => "Failed",
+                            UpdateStage::Cancelled => "Cancelled",
+                        };
+
+                        let downloaded_mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        let status_line = match (prog.stage, prog.total_bytes) {
+                            (UpdateStage::Downloading, Some(total)) if total > 0 => {
+                                let total_mb = total as f64 / (1024.0 * 1024.0);
+                                let pct = (prog.downloaded_bytes as f64 / total as f64 * 100.0)
+                                    .clamp(0.0, 100.0);
+                                format!(
+                                    "{} — {:.2} / {:.2} MB ({:.0}%)",
+                                    stage_label, downloaded_mb, total_mb, pct
+                                )
+                            }
+                            (UpdateStage::Downloading, _) => {
+                                format!("{} — {:.2} MB", stage_label, downloaded_mb)
+                            }
+                            _ => prog
+                                .message
+                                .clone()
+                                .unwrap_or_else(|| format!("{}...", stage_label)),
+                        };
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&status_line)
+                                    .font(FontId::proportional(12.0))
+                                    .color(Color32::from_rgb(0xE5, 0xEC, 0xEE)),
+                            );
+                            if prog.stage == UpdateStage::Downloading {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let cancel_btn = egui::Button::new(
+                                        RichText::new("Cancel")
+                                            .font(FontId::proportional(11.0))
+                                            .color(Color32::from_rgb(0xFC, 0xA5, 0xA5)),
+                                    )
+                                    .fill(Color32::from_rgb(0x3B, 0x1D, 0x24))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x99, 0x1B, 0x1B)))
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui.add(cancel_btn).clicked() {
+                                        cancel_download = true;
+                                    }
+                                });
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        let fraction = match prog.stage {
+                            UpdateStage::Downloading => match prog.total_bytes {
+                                Some(total) if total > 0 => {
+                                    (prog.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0)
+                                }
+                                _ => 0.0,
+                            },
+                            UpdateStage::Verifying | UpdateStage::Restarting => 1.0,
+                            _ => 0.0,
+                        };
+                        let bar = egui::ProgressBar::new(fraction)
+                            .desired_width(ui.available_width())
+                            .show_percentage()
+                            .animate(true);
+                        ui.add(bar);
+                    }
+
+                    if let Some(ref err_msg) = install_error_snapshot {
+                        ui.add_space(10.0);
+                        Frame::NONE
+                            .fill(Color32::from_rgb(0x32, 0x1A, 0x1E))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x99, 0x1B, 0x1B)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!("Update failed: {}", err_msg))
+                                        .font(FontId::proportional(12.0))
+                                        .color(Color32::from_rgb(0xFC, 0xA5, 0xA5)),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let fallback_btn = egui::Button::new(
+                                        RichText::new("Open GitHub Releases")
+                                            .font(FontId::proportional(11.5))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(0x2A, 0x47, 0x5E))
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui.add(fallback_btn).clicked() {
+                                        open_releases_page = true;
+                                    }
+
+                                    let report_btn = egui::Button::new(
+                                        RichText::new("Report Error")
+                                            .font(FontId::proportional(11.5))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(0x7F, 0x1D, 0x1D))
+                                    .corner_radius(CornerRadius::same(4));
+                                    if ui.add(report_btn).clicked() {
+                                        report_update_error = Some(err_msg.clone());
+                                    }
+                                });
+                            });
+                    }
+
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        let install_btn = egui::Button::new(
+                            RichText::new("Download & Install Update")
+                                .color(Color32::from_rgb(0x17, 0x1A, 0x21))
+                                .font(FontId::proportional(12.5))
+                                .strong(),
+                        )
+                        .fill(if is_in_progress {
+                            Color32::from_rgb(0x3B, 0x5D, 0x7A)
+                        } else {
+                            Color32::from_rgb(0x66, 0xC0, 0xF4)
+                        })
+                        .corner_radius(CornerRadius::same(6));
+
+                        if ui
+                            .add_enabled(!is_in_progress, install_btn)
+                            .clicked()
+                        {
+                            start_download_url = Some(update.download_url.clone());
+                        }
+
+                        ui.add_space(8.0);
+                        let gh_btn = egui::Button::new(
+                            RichText::new("GitHub Releases")
+                                .color(Color32::WHITE)
+                                .font(FontId::proportional(12.0)),
+                        )
+                        .fill(Color32::from_rgb(0x21, 0x2C, 0x3D))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x47, 0x5E)))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(gh_btn).clicked() {
+                            open_releases_page = true;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let close_btn = egui::Button::new(
+                                RichText::new("Close")
+                                    .color(Color32::WHITE)
+                                    .font(FontId::proportional(12.0)),
+                            )
+                            .fill(Color32::from_rgb(0x21, 0x2C, 0x3D))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x47, 0x5E)))
+                            .corner_radius(CornerRadius::same(6));
+
+                            if ui
+                                .add_enabled(!is_in_progress, close_btn)
+                                .clicked()
+                            {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                } else {
+                    ui.label("No newer release information available.");
+                    ui.add_space(12.0);
+                    if ui.button("Close").clicked() {
+                        close_modal = true;
+                    }
+                }
+            });
+
+        if cancel_download {
+            if let Some(ref flag) = self.update_cancel_flag {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(url) = start_download_url {
+            self.start_update_download(url, ctx.clone());
+        }
+        if open_releases_page {
+            if let Err(e) = open_url_in_browser(GITHUB_RELEASES_PAGE_URL) {
+                self.push_error(AppError::new(
+                    "BROWSER-001",
+                    "error_manager",
+                    "Unable to Open Browser",
+                    e.clone(),
+                    format!("URL: {}\nError: {}", GITHUB_RELEASES_PAGE_URL, e),
+                ));
+            }
+        }
+        if let Some(err_msg) = report_update_error {
+            self.push_error(AppError::new(
+                "UPD-001",
+                "updater",
+                "Auto-Update Installation Failed",
+                err_msg.clone(),
+                format!(
+                    "Current Version: v{}\nError: {}",
+                    env!("CARGO_PKG_VERSION"),
+                    err_msg
+                ),
+            ));
+        }
+        if close_modal && !self.is_update_in_progress() {
+            self.show_update_modal = false;
+        }
+    }
+
+    fn render_error_modal(&mut self, ctx: &egui::Context) {
+        let Some(err) = self.error_queue.front().cloned() else {
+            return;
+        };
+
+        let mut close_error = false;
+        let mut copy_clicked = false;
+        let mut report_clicked = false;
+
+        let full_report = format_full_report(
+            &err,
+            env!("CARGO_PKG_VERSION"),
+            &self.windows_version,
+        );
+        let recently_copied = self
+            .error_copied_at
+            .map(|t| t.elapsed().as_secs() < 3)
+            .unwrap_or(false);
+
+        let window_title = if err.is_crash {
+            "Application Crash Report"
+        } else {
+            "Application Error"
+        };
+
+        egui::Window::new(window_title)
+            .order(Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(560.0, 440.0))
+            .frame(
+                Frame::NONE
+                    .fill(Color32::from_rgb(0x1B, 0x28, 0x38))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x99, 0x1B, 0x1B)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    render_badge(
+                        ui,
+                        if err.is_crash { "CRASH" } else { "ERROR" },
+                        Color32::from_rgb(0x99, 0x1B, 0x1B),
+                    );
+                    ui.add_space(6.0);
+                    render_badge(ui, &err.code, Color32::from_rgb(0x2A, 0x47, 0x5E));
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(&err.module)
+                            .font(FontId::monospace(11.5))
+                            .color(Color32::from_rgb(0x8F, 0x98, 0xA0)),
+                    );
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(&err.title)
+                        .font(FontId::proportional(15.0))
+                        .color(Color32::WHITE)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&err.message)
+                        .font(FontId::proportional(12.5))
+                        .color(Color32::from_rgb(0xFC, 0xA5, 0xA5)),
+                );
+
+                ui.add_space(10.0);
+                Frame::NONE
+                    .fill(Color32::from_rgb(0x11, 0x18, 0x22))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x24, 0x38, 0x4D)))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ScrollArea::vertical()
+                            .id_salt("error_details_scroll")
+                            .max_height(225.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(&full_report)
+                                        .font(FontId::monospace(11.0))
+                                        .color(Color32::from_rgb(0xC7, 0xD5, 0xE0)),
+                                );
+                            });
+                    });
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let report_btn = egui::Button::new(
+                        RichText::new("Report on GitHub")
+                            .color(Color32::from_rgb(0x17, 0x1A, 0x21))
+                            .font(FontId::proportional(12.5))
+                            .strong(),
+                    )
+                    .fill(Color32::from_rgb(0x66, 0xC0, 0xF4))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([150.0, 32.0], report_btn).clicked() {
+                        report_clicked = true;
+                    }
+
+                    ui.add_space(8.0);
+                    let copy_label = if recently_copied {
+                        "Copied!"
+                    } else {
+                        "Copy Details"
+                    };
+                    let copy_btn = egui::Button::new(
+                        RichText::new(copy_label)
+                            .color(Color32::WHITE)
+                            .font(FontId::proportional(12.0)),
+                    )
+                    .fill(Color32::from_rgb(0x21, 0x2C, 0x3D))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x47, 0x5E)))
+                    .corner_radius(CornerRadius::same(6));
+                    if ui.add_sized([115.0, 32.0], copy_btn).clicked() {
+                        copy_clicked = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close_btn = egui::Button::new(
+                            RichText::new("Close")
+                                .color(Color32::WHITE)
+                                .font(FontId::proportional(12.0)),
+                        )
+                        .fill(Color32::from_rgb(0x21, 0x2C, 0x3D))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x2A, 0x47, 0x5E)))
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add_sized([80.0, 32.0], close_btn).clicked() {
+                            close_error = true;
+                        }
+                    });
+                });
+            });
+
+        if copy_clicked {
+            ctx.copy_text(full_report.clone());
+            self.error_copied_at = Some(std::time::Instant::now());
+            self.set_status("Error details copied to clipboard.");
+        }
+
+        if report_clicked {
+            let issue_url = build_github_issue_url(
+                &err,
+                env!("CARGO_PKG_VERSION"),
+                &self.windows_version,
+            );
+            if issue_url.len() >= MAX_ISSUE_URL_LEN - 128 {
+                ctx.copy_text(full_report);
+            }
+            if let Err(e) = open_url_in_browser(&issue_url) {
+                self.set_status(&format!("Failed to open browser: {}", e));
+            }
+        }
+
+        if close_error {
+            self.error_queue.pop_front();
+            self.error_copied_at = None;
         }
     }
 
@@ -4647,56 +5363,91 @@ fn render_favorite_star_button(ui: &mut Ui, is_favorite: bool, size: f32) -> egu
     })
 }
 
-fn render_search_clear_button(ui: &mut Ui, size: egui::Vec2, is_enabled: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        size,
-        if is_enabled { egui::Sense::click() } else { egui::Sense::hover() },
-    );
-    let is_hovered = is_enabled && response.hovered();
-
-    let bg_color = if is_hovered {
-        Color32::from_rgb(0x2A, 0x38, 0x4D)
-    } else {
-        Color32::from_rgb(0x1E, 0x2D, 0x3D)
-    };
-    let stroke_color = if is_hovered {
-        Color32::from_rgb(0x66, 0xC0, 0xF4)
-    } else if is_enabled {
-        Color32::from_rgb(0x32, 0x52, 0x70)
-    } else {
-        Color32::from_rgb(0x22, 0x30, 0x40)
-    };
-
-    ui.painter().rect_filled(rect, CornerRadius::same(6), bg_color);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0_f32, stroke_color),
-        StrokeKind::Inside,
-    );
-
-    let icon_color = if is_enabled {
-        if is_hovered {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(0xC7, 0xD5, 0xE0)
+fn build_markdown_layout_job(
+    spans: &[MarkdownSpan],
+    font_size: f32,
+    base_color: Color32,
+    bold_all: bool,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    for span in spans {
+        match span {
+            MarkdownSpan::Normal(text) => {
+                let color = if bold_all { Color32::WHITE } else { base_color };
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color,
+                        ..Default::default()
+                    },
+                );
+            }
+            MarkdownSpan::Bold(text) => {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::proportional(font_size),
+                        color: Color32::WHITE,
+                        ..Default::default()
+                    },
+                );
+            }
+            MarkdownSpan::Code(text) => {
+                job.append(
+                    text,
+                    0.0,
+                    TextFormat {
+                        font_id: FontId::monospace((font_size - 0.5).max(10.0)),
+                        color: Color32::from_rgb(0x66, 0xC0, 0xF4),
+                        background: Color32::from_rgb(0x1B, 0x28, 0x38),
+                        ..Default::default()
+                    },
+                );
+            }
         }
-    } else {
-        Color32::from_rgb(0x6B, 0x72, 0x80)
-    };
+    }
+    job
+}
 
-    let c = rect.center();
-    let d = 4.5_f32;
-    ui.painter().line_segment(
-        [pos2(c.x - d, c.y - d), pos2(c.x + d, c.y + d)],
-        Stroke::new(1.8_f32, icon_color),
-    );
-    ui.painter().line_segment(
-        [pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)],
-        Stroke::new(1.8_f32, icon_color),
-    );
-
-    response.on_hover_text("Clear search")
+fn render_markdown_blocks(ui: &mut Ui, blocks: &[MarkdownBlock]) {
+    let body_color = Color32::from_rgb(0xC7, 0xD5, 0xE0);
+    for block in blocks {
+        match block {
+            MarkdownBlock::Heading(level, spans) => {
+                let (size, color) = match level {
+                    1 => (15.0_f32, Color32::WHITE),
+                    2 => (13.5_f32, Color32::from_rgb(0xE5, 0xEC, 0xEE)),
+                    _ => (12.5_f32, Color32::from_rgb(0x66, 0xC0, 0xF4)),
+                };
+                ui.add_space(4.0);
+                let job = build_markdown_layout_job(spans, size, color, true);
+                ui.label(job);
+                ui.add_space(2.0);
+            }
+            MarkdownBlock::Bullet(spans) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("•")
+                            .font(FontId::proportional(12.0))
+                            .color(Color32::from_rgb(0x66, 0xC0, 0xF4)),
+                    );
+                    let job = build_markdown_layout_job(spans, 12.0, body_color, false);
+                    ui.label(job);
+                });
+            }
+            MarkdownBlock::Paragraph(spans) => {
+                let job = build_markdown_layout_job(spans, 12.0, body_color, false);
+                ui.label(job);
+            }
+            MarkdownBlock::Empty => {
+                ui.add_space(4.0);
+            }
+        }
+    }
 }
 
 fn render_refresh_icon_button(ui: &mut Ui, size: egui::Vec2, is_enabled: bool) -> egui::Response {
