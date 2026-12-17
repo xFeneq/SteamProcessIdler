@@ -777,6 +777,7 @@ impl eframe::App for SteamProcessIdlerApp {
         }
 
         let is_any_modal_open = self.has_active_modal();
+        let was_popup_open = ctx.memory(|m| m.any_popup_open());
 
         self.render_top_panel(ctx);
 
@@ -808,7 +809,7 @@ impl eframe::App for SteamProcessIdlerApp {
                     .inner_margin(Margin::same(12)),
             )
             .show(ctx, |ui| {
-                self.render_center_content(ctx, ui, is_any_modal_open);
+                self.render_center_content(ctx, ui, is_any_modal_open, was_popup_open);
             });
 
         if !self.settings.right_panel_visible {
@@ -1494,7 +1495,15 @@ impl SteamProcessIdlerApp {
         }
     }
 
-    fn render_center_content(&mut self, ctx: &egui::Context, ui: &mut Ui, is_any_modal_open: bool) {
+    fn render_center_content(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut Ui,
+        is_any_modal_open: bool,
+        was_popup_open: bool,
+    ) {
+        let toolbar_popup_blocking = was_popup_open || ctx.memory(|m| m.any_popup_open());
+        let toolbar_clicks_allowed = !is_any_modal_open && !toolbar_popup_blocking;
         let mut filtered_indices: Vec<(bool, usize)> = {
             let mut list = Vec::new();
 
@@ -1598,14 +1607,14 @@ impl SteamProcessIdlerApp {
                     Stroke::new(1.6_f32, icon_color),
                 );
 
-                if clear_response.on_hover_text("Clear search").clicked() && !is_any_modal_open {
+                if clear_response.on_hover_text("Clear search").clicked() && toolbar_clicks_allowed {
                     self.search_query.clear();
                     clear_clicked = true;
                     search_response.request_focus();
                 }
             }
 
-            if search_bg_response.clicked() && !clear_clicked && !is_any_modal_open {
+            if search_bg_response.clicked() && !clear_clicked && toolbar_clicks_allowed {
                 search_response.request_focus();
             }
 
@@ -1629,13 +1638,17 @@ impl SteamProcessIdlerApp {
             render_counter_pill(ui, filtered_indices.len(), total_count);
 
             ui.add_space(8.0);
-            if render_view_mode_buttons(ui, &mut self.settings.view_mode).changed() {
+            if render_view_mode_buttons(ui, &mut self.settings.view_mode, toolbar_clicks_allowed)
+                .changed()
+            {
                 save_settings(&self.settings);
             }
 
             ui.add_space(8.0);
             let refresh_enabled = !is_any_modal_open;
-            if render_refresh_icon_button(ui, vec2(34.0, 34.0), refresh_enabled).clicked() {
+            if render_refresh_icon_button(ui, vec2(34.0, 34.0), refresh_enabled).clicked()
+                && toolbar_clicks_allowed
+            {
                 self.refresh_library();
                 self.set_status("Library refreshed.");
             }
@@ -1656,15 +1669,15 @@ impl SteamProcessIdlerApp {
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {
-            filter_pill(ui, "Favorites", &mut self.filter_favorites);
+            filter_pill(ui, "Favorites", &mut self.filter_favorites, toolbar_clicks_allowed);
             ui.add_space(6.0);
-            filter_pill(ui, "DC", &mut self.filter_discord);
+            filter_pill(ui, "DC", &mut self.filter_discord, toolbar_clicks_allowed);
             ui.add_space(6.0);
-            filter_pill(ui, "Never Played", &mut self.filter_never_played);
+            filter_pill(ui, "Never Played", &mut self.filter_never_played, toolbar_clicks_allowed);
             ui.add_space(6.0);
-            filter_pill(ui, "Hide VAC", &mut self.filter_hide_vac);
+            filter_pill(ui, "Hide VAC", &mut self.filter_hide_vac, toolbar_clicks_allowed);
             ui.add_space(6.0);
-            filter_pill(ui, "Hide AC", &mut self.filter_hide_ac);
+            filter_pill(ui, "Hide AC", &mut self.filter_hide_ac, toolbar_clicks_allowed);
 
             ui.add_space(12.0);
             ui.label(
@@ -1713,9 +1726,15 @@ impl SteamProcessIdlerApp {
         ui.separator();
         ui.add_space(8.0);
 
+        let popup_blocking_cards = was_popup_open || ctx.memory(|m| m.any_popup_open());
+
         match self.settings.view_mode {
-            ViewMode::List => self.render_list_view(ctx, ui, &filtered_indices, is_any_modal_open),
-            ViewMode::Grid => self.render_grid_view(ctx, ui, &filtered_indices, is_any_modal_open),
+            ViewMode::List => {
+                self.render_list_view(ctx, ui, &filtered_indices, is_any_modal_open, popup_blocking_cards)
+            }
+            ViewMode::Grid => {
+                self.render_grid_view(ctx, ui, &filtered_indices, is_any_modal_open, popup_blocking_cards)
+            }
         }
     }
 
@@ -1770,6 +1789,7 @@ impl SteamProcessIdlerApp {
         ui: &mut Ui,
         filtered_indices: &[(bool, usize)],
         is_any_modal_open: bool,
+        popup_blocking: bool,
     ) {
         let mut launched_game = None;
         let mut stopped_app_id = None;
@@ -1872,6 +1892,8 @@ impl SteamProcessIdlerApp {
                                         if game.is_custom {
                                             render_badge(ui, "CUSTOM", Color32::from_rgb(0x6A, 0x4B, 0x94));
                                         }
+                                        let badge_clicks_allowed =
+                                            !is_any_modal_open && !popup_blocking && !ctx.memory(|m| m.any_popup_open());
                                         if game.is_discord_detectable {
                                             let dc_res = render_clickable_badge(
                                                 ui,
@@ -1880,7 +1902,7 @@ impl SteamProcessIdlerApp {
                                                 "Recognized in Discord's detectable games database. Click for details.",
                                             );
                                             dc_badge_rect = Some(dc_res.rect);
-                                            if !is_any_modal_open && dc_res.clicked() {
+                                            if badge_clicks_allowed && dc_res.clicked() {
                                                 dc_info_action = true;
                                             }
                                         }
@@ -1892,7 +1914,7 @@ impl SteamProcessIdlerApp {
                                                 "Valve Anti-Cheat (VAC) protected. Click for details.",
                                             );
                                             vac_badge_rect = Some(vac_res.rect);
-                                            if !is_any_modal_open && vac_res.clicked() {
+                                            if badge_clicks_allowed && vac_res.clicked() {
                                                 vac_info_action = true;
                                             }
                                         }
@@ -1904,7 +1926,7 @@ impl SteamProcessIdlerApp {
                                                 "Third-party Anti-Cheat detected. Click for details.",
                                             );
                                             ac_badge_rect = Some(ac_res.rect);
-                                            if !is_any_modal_open && ac_res.clicked() {
+                                            if badge_clicks_allowed && ac_res.clicked() {
                                                 ac_info_action = true;
                                             }
                                         }
@@ -1963,18 +1985,21 @@ impl SteamProcessIdlerApp {
                                 });
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let card_clicks_allowed = !is_any_modal_open
+                                        && !popup_blocking
+                                        && !ctx.memory(|m| m.any_popup_open());
                                     ui.add_space(12.0);
 
                                     if game.is_running {
                                         let res = render_stop_button(ui, vec2(106.0, 34.0), "Stop", !is_any_modal_open);
                                         launch_btn_rect = Some(res.rect);
-                                        if !is_any_modal_open && res.clicked() {
+                                        if card_clicks_allowed && res.clicked() {
                                             stopped_app_id = Some(game.app_id);
                                         }
                                     } else {
                                         let res = render_launch_button(ui, vec2(106.0, 34.0), "Launch", !is_any_modal_open);
                                         launch_btn_rect = Some(res.rect);
-                                        if !is_any_modal_open && res.clicked() {
+                                        if card_clicks_allowed && res.clicked() {
                                             launched_game = Some(game.clone());
                                         }
                                     }
@@ -1984,7 +2009,7 @@ impl SteamProcessIdlerApp {
                                     let edit_enabled = !is_any_modal_open && !game.is_running;
                                     let res = render_edit_text_button(ui, vec2(62.0, 34.0), edit_enabled);
                                     edit_btn_rect = Some(res.rect);
-                                    if edit_enabled && res.clicked() {
+                                    if edit_enabled && card_clicks_allowed && res.clicked() {
                                         edit_game_action = Some((game.clone(), is_custom));
                                     }
 
@@ -1993,7 +2018,7 @@ impl SteamProcessIdlerApp {
                                     let res = render_plus_icon_button(ui, vec2(34.0, 34.0), 6, !is_any_modal_open)
                                         .on_hover_text("Add to Session Queue");
                                     queue_btn_rect = Some(res.rect);
-                                    if !is_any_modal_open && res.clicked() {
+                                    if card_clicks_allowed && res.clicked() {
                                         queue_add_action = Some(game.clone());
                                     }
 
@@ -2002,7 +2027,7 @@ impl SteamProcessIdlerApp {
                                     let is_fav = self.settings.favorite_app_ids.contains(&game.app_id);
                                     let star_res = render_favorite_star_button(ui, is_fav, 34.0);
                                     star_btn_rect = Some(star_res.rect);
-                                    if !is_any_modal_open && star_res.clicked() {
+                                    if card_clicks_allowed && star_res.clicked() {
                                         if is_fav {
                                             self.settings.favorite_app_ids.retain(|&id| id != game.app_id);
                                         } else {
@@ -2019,7 +2044,9 @@ impl SteamProcessIdlerApp {
                 ui.data_mut(|d| d.insert_temp(card_id, card_rect));
                 ui.add_space(5.0);
 
-                if !is_any_modal_open {
+                let block_card_interaction =
+                    is_any_modal_open || popup_blocking || ctx.memory(|m| m.any_popup_open());
+                if !block_card_interaction {
                     let is_inside_interactive = |pos: egui::Pos2| -> bool {
                         launch_btn_rect.map_or(false, |r| r.contains(pos))
                             || edit_btn_rect.map_or(false, |r| r.contains(pos))
@@ -2033,6 +2060,7 @@ impl SteamProcessIdlerApp {
 
                     if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                         if ctx.input(|i| i.pointer.primary_clicked())
+                            && ctx.layer_id_at(pos) == Some(ui.layer_id())
                             && scroll_clip_rect.contains(pos)
                             && card_rect.contains(pos)
                             && !is_inside_interactive(pos)
@@ -2042,7 +2070,8 @@ impl SteamProcessIdlerApp {
                     }
 
                     if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-                        if scroll_clip_rect.contains(pos)
+                        if ctx.layer_id_at(pos) == Some(ui.layer_id())
+                            && scroll_clip_rect.contains(pos)
                             && card_rect.contains(pos)
                             && !is_inside_interactive(pos)
                         {
@@ -2099,6 +2128,7 @@ impl SteamProcessIdlerApp {
         ui: &mut Ui,
         filtered_indices: &[(bool, usize)],
         is_any_modal_open: bool,
+        popup_blocking: bool,
     ) {
         let mut launched_game = None;
         let mut stopped_app_id = None;
@@ -2222,6 +2252,9 @@ impl SteamProcessIdlerApp {
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
                                             ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                                            let grid_clicks_allowed = !is_any_modal_open
+                                                && !popup_blocking
+                                                && !ctx.memory(|m| m.any_popup_open());
                                             if game.is_custom {
                                                 render_badge(ui, "CUSTOM", Color32::from_rgb(0x6A, 0x4B, 0x94));
                                             }
@@ -2233,7 +2266,7 @@ impl SteamProcessIdlerApp {
                                                     "Recognized in Discord's detectable games database. Click for details.",
                                                 );
                                                 dc_badge_rect = Some(dc_res.rect);
-                                                if !is_any_modal_open && dc_res.clicked() {
+                                                if grid_clicks_allowed && dc_res.clicked() {
                                                     dc_info_action = true;
                                                 }
                                             }
@@ -2245,7 +2278,7 @@ impl SteamProcessIdlerApp {
                                                     "Valve Anti-Cheat (VAC) protected. Click for details.",
                                                 );
                                                 vac_badge_rect = Some(vac_res.rect);
-                                                if !is_any_modal_open && vac_res.clicked() {
+                                                if grid_clicks_allowed && vac_res.clicked() {
                                                     vac_info_action = true;
                                                 }
                                             }
@@ -2257,7 +2290,7 @@ impl SteamProcessIdlerApp {
                                                     "Third-party Anti-Cheat detected. Click for details.",
                                                 );
                                                 ac_badge_rect = Some(ac_res.rect);
-                                                if !is_any_modal_open && ac_res.clicked() {
+                                                if grid_clicks_allowed && ac_res.clicked() {
                                                     ac_info_action = true;
                                                 }
                                             }
@@ -2273,17 +2306,20 @@ impl SteamProcessIdlerApp {
                                         vec2(card_inner_width, 30.0),
                                         Layout::left_to_right(Align::Center),
                                         |ui| {
+                                            let card_clicks_allowed = !is_any_modal_open
+                                                && !popup_blocking
+                                                && !ctx.memory(|m| m.any_popup_open());
                                             ui.spacing_mut().item_spacing = vec2(btn_gap, 0.0);
                                             if game.is_running {
                                                 let res = render_stop_button(ui, vec2(launch_width, 30.0), "Stop", !is_any_modal_open);
                                                 launch_btn_rect = Some(res.rect);
-                                                if res.clicked() && !is_any_modal_open {
+                                                if res.clicked() && card_clicks_allowed {
                                                     stopped_app_id = Some(game.app_id);
                                                 }
                                             } else {
                                                 let res = render_launch_button(ui, vec2(launch_width, 30.0), "Launch", !is_any_modal_open);
                                                 launch_btn_rect = Some(res.rect);
-                                                if res.clicked() && !is_any_modal_open {
+                                                if res.clicked() && card_clicks_allowed {
                                                     launched_game = Some(game.clone());
                                                 }
                                             }
@@ -2291,14 +2327,14 @@ impl SteamProcessIdlerApp {
                                             let edit_enabled = !is_any_modal_open && !game.is_running;
                                             let res = render_edit_icon_button(ui, vec2(btn_size, btn_size), 6, edit_enabled);
                                             edit_btn_rect = Some(res.rect);
-                                            if res.clicked() && edit_enabled {
+                                            if res.clicked() && edit_enabled && card_clicks_allowed {
                                                 edit_game_action = Some((game.clone(), is_custom));
                                             }
 
                                             let res = render_plus_icon_button(ui, vec2(btn_size, btn_size), 6, !is_any_modal_open)
                                                 .on_hover_text("Add to Session Queue");
                                             queue_btn_rect = Some(res.rect);
-                                            if res.clicked() && !is_any_modal_open {
+                                            if res.clicked() && card_clicks_allowed {
                                                 queue_add_action = Some(game.clone());
                                             }
 
@@ -2306,7 +2342,7 @@ impl SteamProcessIdlerApp {
                                             let star_res = render_favorite_star_button(ui, is_fav, btn_size)
                                                 .on_hover_text("Toggle Favorite");
                                             star_btn_rect = Some(star_res.rect);
-                                            if star_res.clicked() && !is_any_modal_open {
+                                            if star_res.clicked() && card_clicks_allowed {
                                                 if is_fav {
                                                     self.settings.favorite_app_ids.retain(|&id| id != game.app_id);
                                                 } else {
@@ -2321,7 +2357,9 @@ impl SteamProcessIdlerApp {
 
                         let card_rect = card_response.response.rect;
 
-                        if !is_any_modal_open {
+                        let block_card_interaction =
+                            is_any_modal_open || popup_blocking || ctx.memory(|m| m.any_popup_open());
+                        if !block_card_interaction {
                             let is_inside_interactive = |pos: egui::Pos2| -> bool {
                                 launch_btn_rect.map_or(false, |r| r.contains(pos))
                                     || edit_btn_rect.map_or(false, |r| r.contains(pos))
@@ -2334,6 +2372,7 @@ impl SteamProcessIdlerApp {
 
                             if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                                 if ctx.input(|i| i.pointer.primary_clicked())
+                                    && ctx.layer_id_at(pos) == Some(ui.layer_id())
                                     && scroll_clip_rect.contains(pos)
                                     && card_rect.contains(pos)
                                     && !is_inside_interactive(pos)
@@ -2343,7 +2382,8 @@ impl SteamProcessIdlerApp {
                             }
 
                             if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-                                if scroll_clip_rect.contains(pos)
+                                if ctx.layer_id_at(pos) == Some(ui.layer_id())
+                                    && scroll_clip_rect.contains(pos)
                                     && card_rect.contains(pos)
                                     && !is_inside_interactive(pos)
                                 {
@@ -4264,7 +4304,7 @@ fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
     response
 }
 
-fn filter_pill(ui: &mut Ui, label: &str, active: &mut bool) -> egui::Response {
+fn filter_pill(ui: &mut Ui, label: &str, active: &mut bool, clicks_allowed: bool) -> egui::Response {
     let bg = if *active {
         Color32::from_rgb(0x2A, 0x47, 0x5E)
     } else {
@@ -4294,7 +4334,7 @@ fn filter_pill(ui: &mut Ui, label: &str, active: &mut bool) -> egui::Response {
     .corner_radius(CornerRadius::same(6));
 
     let res = ui.add_sized([90.0, 28.0], btn);
-    if res.clicked() {
+    if clicks_allowed && res.clicked() {
         *active = !*active;
     }
     res
@@ -4948,16 +4988,17 @@ fn render_gear_button(ui: &mut Ui, is_open: bool, is_enabled: bool) -> egui::Res
     response.on_hover_text("Settings")
 }
 
-fn render_view_mode_buttons(ui: &mut Ui, mode: &mut ViewMode) -> egui::Response {
+fn render_view_mode_buttons(
+    ui: &mut Ui,
+    mode: &mut ViewMode,
+    clicks_allowed: bool,
+) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(68.0, 34.0), egui::Sense::click());
     let left_rect = egui::Rect::from_min_max(rect.min, pos2(rect.center().x, rect.max.y));
     let right_rect = egui::Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max);
 
-    let pointer_pos = ui.ctx().input(|i| i.pointer.interact_pos());
-    let clicked = ui.ctx().input(|i| i.pointer.primary_clicked());
-
-    if let Some(pos) = pointer_pos {
-        if clicked {
+    if clicks_allowed && response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
             if left_rect.contains(pos) && *mode != ViewMode::List {
                 *mode = ViewMode::List;
                 response.mark_changed();
