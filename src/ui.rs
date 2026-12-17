@@ -1521,9 +1521,13 @@ impl SteamProcessIdlerApp {
             let search_total_width = 340.0_f32;
             let search_height = 34.0_f32;
             let clear_reserve = 28.0_f32;
-            let (search_rect, _) = ui.allocate_exact_size(
+            let (search_rect, search_bg_response) = ui.allocate_exact_size(
                 vec2(search_total_width, search_height),
-                egui::Sense::hover(),
+                if !is_any_modal_open {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
             );
 
             ui.painter().rect_filled(
@@ -1537,6 +1541,13 @@ impl SteamProcessIdlerApp {
                 pos2(search_rect.max.x - clear_reserve, search_rect.max.y - 4.0),
             );
 
+            let mut input_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(input_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            input_ui.set_clip_rect(input_rect.intersect(ui.clip_rect()));
+
             let search_edit = egui::TextEdit::singleline(&mut self.search_query)
                 .frame(false)
                 .hint_text("Search by name, AppID, or .exe...")
@@ -1544,10 +1555,11 @@ impl SteamProcessIdlerApp {
                 .desired_width(input_rect.width())
                 .vertical_align(Align::Center);
 
-            let search_response = ui.put(input_rect, search_edit);
+            let search_response = input_ui.add_sized(input_rect.size(), search_edit);
 
             let has_search_text = !self.search_query.is_empty();
             let mut clear_hovered = false;
+            let mut clear_clicked = false;
             if has_search_text {
                 let clear_rect = egui::Rect::from_min_max(
                     pos2(search_rect.max.x - 26.0, search_rect.min.y + 4.0),
@@ -1588,12 +1600,17 @@ impl SteamProcessIdlerApp {
 
                 if clear_response.on_hover_text("Clear search").clicked() && !is_any_modal_open {
                     self.search_query.clear();
+                    clear_clicked = true;
                     search_response.request_focus();
                 }
             }
 
-            let container_hovered =
-                !is_any_modal_open && (search_response.hovered() || clear_hovered);
+            if search_bg_response.clicked() && !clear_clicked && !is_any_modal_open {
+                search_response.request_focus();
+            }
+
+            let container_hovered = !is_any_modal_open
+                && (search_response.hovered() || search_bg_response.hovered() || clear_hovered);
             let border_stroke = if search_response.has_focus() {
                 Stroke::new(1.25_f32, Color32::from_rgb(0x66, 0xC0, 0xF4))
             } else if container_hovered {
